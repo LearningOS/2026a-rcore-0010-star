@@ -26,7 +26,7 @@ use crate::timer::remove_timer;
 use alloc::{sync::Arc, vec::Vec};
 use lazy_static::*;
 use manager::fetch_task;
-use process::ProcessControlBlock;
+pub(crate) use process::ProcessControlBlock;
 use switch::__switch;
 
 pub use context::TaskContext;
@@ -82,6 +82,11 @@ pub fn exit_current_and_run_next(exit_code: i32) {
     let process = task.process.upgrade().unwrap();
     let tid = task_inner.res.as_ref().unwrap().tid;
     // record exit code
+    {
+        let mut pcb = process.inner_exclusive_access();
+        pcb.locks.forget(tid);
+        pcb.permits.forget(tid);
+    }
     task_inner.exit_code = Some(exit_code);
     task_inner.res = None;
     // here we do not remove the thread since we are still using the kstack

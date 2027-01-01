@@ -64,7 +64,7 @@ impl Inode {
                 disk_inode.read_at(DIRENT_SZ * i, dirent.as_bytes_mut(), &self.block_device,),
                 DIRENT_SZ,
             );
-            if dirent.name() == name {
+            if dirent.inode_id() != 0 && dirent.name() == name {
                 return Some(dirent.inode_id() as u32);
             }
         }
@@ -104,6 +104,9 @@ impl Inode {
     }
     /// create a file with 'name' in the root directory
     pub fn create(&self, name: &str) -> Option<Arc<Inode>> {
+        if !Self::valid_name(name) {
+            return None;
+        }
         let mut fs = self.fs.lock();
         let op = |root_inode: &mut DiskInode| {
             // assert it is a directory
@@ -124,20 +127,7 @@ impl Inode {
             .modify(new_inode_block_offset, |new_inode: &mut DiskInode| {
                 new_inode.initialize(DiskInodeType::File);
             });
-        self.modify_disk_inode(|root_inode| {
-            // append file in the dirent
-            let file_count = (root_inode.size as usize) / DIRENT_SZ;
-            let new_size = (file_count + 1) * DIRENT_SZ;
-            // increase size
-            self.increase_size(new_size as u32, root_inode, &mut fs);
-            // write dirent
-            let dirent = DirEntry::new(name, new_inode_id);
-            root_inode.write_at(
-                file_count * DIRENT_SZ,
-                dirent.as_bytes(),
-                &self.block_device,
-            );
-        });
+        self.insert_name(&mut fs, name, new_inode_id);
 
         let (block_id, block_offset) = fs.get_disk_inode_pos(new_inode_id);
         block_cache_sync_all();
@@ -164,7 +154,9 @@ impl Inode {
                     disk_inode.read_at(i * DIRENT_SZ, dirent.as_bytes_mut(), &self.block_device,),
                     DIRENT_SZ,
                 );
-                v.push(String::from(dirent.name()));
+                if dirent.inode_id() != 0 {
+                    v.push(String::from(dirent.name()));
+                }
             }
             v
         })
@@ -195,6 +187,102 @@ impl Inode {
                 fs.dealloc_data(data_block);
             }
         });
+        block_cache_sync_all();
+    }
+}
+
+impl Inode {
+    fn valid_name(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 27
+            && !name.contains('/')
+            && !name.contains('\0')
+            && name != "."
+            && name != ".."
+    }
+
+    fn entries<'a>(&'a self, dir: &'a DiskInode) -> impl Iterator<Item = (usize, DirEntry)> + 'a {
+        (0..dir.size as usize).step_by(DIRENT_SZ).map(move |off| {
+            let mut ent = DirEntry::empty();
+            assert_eq!(
+                dir.read_at(off, ent.as_bytes_mut(), &self.block_device),
+                DIRENT_SZ
+            );
+            (off, ent)
+        })
+    }
+
+    fn insert_name(&self, fs: &mut MutexGuard<EasyFileSystem>, name: &str, id: u32) {
+        self.modify_disk_inode(|dir| {
+            let hole = self.entries(dir).find(|(_, e)| e.inode_id() == 0);
+            let offset = if let Some((off, _)) = hole {
+                off
+            } else {
+                let end = dir.size;
+                self.increase_size(end + DIRENT_SZ as u32, dir, fs);
+                end as usize
+            };
+            dir.write_at(
+                offset,
+                DirEntry::new(name, id).as_bytes(),
+                &self.block_device,
+            );
+        });
+    }
+
+    /// Add another directory entry for an existing file.
+    pub fn link(&self, old: &str, new: &str) -> Option<()> {
+        if !Self::valid_name(new) {
+            return None;
+        }
+        let mut fs = self.fs.lock();
+        let id = self.read_disk_inode(|dir| {
+            if self.find_inode_id(new, dir).is_some() {
+                return None;
+            }
+            self.find_inode_id(old, dir)
+        })?;
+        self.insert_name(&mut fs, new, id);
+        block_cache_sync_all();
+        Some(())
+    }
+
+    /// Remove one name. The caller tracks outstanding open handles.
+    pub fn unlink(&self, name: &str) -> Option<()> {
+        let _fs = self.fs.lock();
+        self.modify_disk_inode(|dir| {
+            let (offset, _) = self
+                .entries(dir)
+                .find(|(_, e)| e.inode_id() != 0 && e.name() == name)?;
+            dir.write_at(offset, DirEntry::empty().as_bytes(), &self.block_device);
+            Some(())
+        })?;
+        block_cache_sync_all();
+        Some(())
+    }
+
+    /// Recover the stable inode number from its on-disk position.
+    pub fn number(&self) -> u32 {
+        self.fs
+            .lock()
+            .inode_number(self.block_id, self.block_offset)
+    }
+
+    /// Count live names in the flat root directory.
+    pub fn links(&self, id: u32) -> u32 {
+        let _fs = self.fs.lock();
+        self.read_disk_inode(|dir| {
+            self.entries(dir)
+                .filter(|(_, e)| e.inode_id() == id)
+                .count() as u32
+        })
+    }
+
+    /// Reclaim a file after the last link and open handle disappear.
+    pub fn reclaim(&self) {
+        let id = self.number();
+        self.clear();
+        self.fs.lock().free_inode(id);
         block_cache_sync_all();
     }
 }

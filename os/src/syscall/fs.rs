@@ -123,29 +123,44 @@ pub fn sys_dup(fd: usize) -> isize {
     new_fd as isize
 }
 
-/// YOUR JOB: Implement fstat.
-pub fn sys_fstat(_fd: usize, _st: *mut Stat) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_fstat NOT IMPLEMENTED",
-        current_task().unwrap().process.upgrade().unwrap().getpid()
-    );
-    -1
+// LearningOS rCore-Tutorial-Guide ch6 and test cases: inode links and file metadata.
+// ChatGPT assisted with implementation and testing.
+/// Return regular-file metadata in the user Stat layout.
+pub fn sys_fstat(fd: usize, st: *mut Stat) -> isize {
+    let owner = current_process();
+    let Some(file) = owner
+        .inner_exclusive_access()
+        .fd_table
+        .get(fd)
+        .and_then(Clone::clone)
+    else {
+        return -1;
+    };
+    let Some((ino, links)) = file.metadata() else {
+        return -1;
+    };
+    // dev and the reserved tail are zero. Never expose kernel padding.
+    let mut bytes = [0u8; core::mem::size_of::<Stat>()];
+    bytes[8..16].copy_from_slice(&(ino as u64).to_ne_bytes());
+    bytes[16..20].copy_from_slice(&crate::fs::StatMode::FILE.bits().to_ne_bytes());
+    bytes[20..24].copy_from_slice(&links.to_ne_bytes());
+    super::process::with_memory(|m| m.copy_out(st as usize, &bytes)).map_or(-1, |_| 0)
 }
 
-/// YOUR JOB: Implement linkat.
-pub fn sys_linkat(_old_name: *const u8, _new_name: *const u8) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_linkat NOT IMPLEMENTED",
-        current_task().unwrap().process.upgrade().unwrap().getpid()
-    );
-    -1
+/// Add a second name for a regular file.
+pub fn sys_linkat(old: *const u8, new: *const u8) -> isize {
+    let (Some(old), Some(new)) =
+        super::process::with_memory(|m| (m.read_path(old as usize), m.read_path(new as usize)))
+    else {
+        return -1;
+    };
+    crate::fs::link(&old, &new).map_or(-1, |_| 0)
 }
 
-/// YOUR JOB: Implement unlinkat.
-pub fn sys_unlinkat(_name: *const u8) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_unlinkat NOT IMPLEMENTED",
-        current_task().unwrap().process.upgrade().unwrap().getpid()
-    );
-    -1
+/// Remove one directory entry.
+pub fn sys_unlinkat(name: *const u8) -> isize {
+    let Some(name) = super::process::with_memory(|m| m.read_path(name as usize)) else {
+        return -1;
+    };
+    crate::fs::unlink(&name).map_or(-1, |_| 0)
 }

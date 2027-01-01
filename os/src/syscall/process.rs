@@ -146,39 +146,29 @@ pub fn sys_kill(pid: usize, signal: u32) -> isize {
     }
 }
 
-/// get_time syscall
-///
-/// YOUR JOB: get time with second and microsecond
-/// HINT: You might reimplement it with virtual memory management.
-/// HINT: What if [`TimeVal`] is splitted by two pages ?
-pub fn sys_get_time(_ts: *mut TimeVal, _tz: usize) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_get_time NOT IMPLEMENTED",
-        current_task().unwrap().process.upgrade().unwrap().getpid()
-    );
-    -1
+/// Copy seconds and microseconds to the caller, including across page boundaries.
+pub fn sys_get_time(ts: *mut TimeVal, _tz: usize) -> isize {
+    let us = crate::timer::get_time_us();
+    let time = TimeVal {
+        sec: us / 1_000_000,
+        usec: us % 1_000_000,
+    };
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&time.sec.to_ne_bytes());
+    bytes[8..].copy_from_slice(&time.usec.to_ne_bytes());
+    with_memory(|m| m.copy_out(ts as usize, &bytes)).map_or(-1, |_| 0)
 }
 
-/// mmap syscall
-///
-/// YOUR JOB: Implement mmap.
-pub fn sys_mmap(_start: usize, _len: usize, _port: usize) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_mmap NOT IMPLEMENTED",
-        current_task().unwrap().process.upgrade().unwrap().getpid()
-    );
-    -1
+// LearningOS rCore-Tutorial-Guide ch4 and test cases: page permissions and range validation.
+// ChatGPT assisted with implementation and testing.
+/// Map an unused, page-aligned user range.
+pub fn sys_mmap(start: usize, len: usize, prot: usize) -> isize {
+    with_memory(|m| m.mmap(start, len, prot)).map_or(-1, |_| 0)
 }
 
-/// munmap syscall
-///
-/// YOUR JOB: Implement munmap.
-pub fn sys_munmap(_start: usize, _len: usize) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_munmap NOT IMPLEMENTED",
-        current_task().unwrap().process.upgrade().unwrap().getpid()
-    );
-    -1
+/// Unmap only after validating the whole range.
+pub fn sys_munmap(start: usize, len: usize) -> isize {
+    with_memory(|m| m.munmap(start, len)).map_or(-1, |_| 0)
 }
 
 /// change data segment size
@@ -190,24 +180,41 @@ pub fn sys_munmap(_start: usize, _len: usize) -> isize {
 //     -1
 // }
 
-/// spawn syscall
-/// YOUR JOB: Implement spawn.
-/// HINT: fork + exec =/= spawn
-pub fn sys_spawn(_path: *const u8) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_spawn NOT IMPLEMENTED",
-        current_task().unwrap().process.upgrade().unwrap().getpid()
-    );
-    -1
+// LearningOS rCore-Tutorial-Guide ch5 and test cases: process creation and stride scheduling.
+// ChatGPT assisted with implementation and testing.
+/// Load a fresh image and register a waitable child without copying the parent.
+pub fn sys_spawn(path: *const u8) -> isize {
+    let Some(name) = with_memory(|m| m.read_path(path as usize)) else {
+        return -1;
+    };
+    let Some(inode) = open_file(&name, OpenFlags::RDONLY) else {
+        return -1;
+    };
+    let image = inode.read_all();
+    if !image.starts_with(b"\x7fELF") {
+        return -1;
+    }
+    let parent = current_process();
+    let child = crate::task::ProcessControlBlock::new(&image);
+    let pid = child.getpid();
+    child.inner_exclusive_access().parent = Some(Arc::downgrade(&parent));
+    parent
+        .inner_exclusive_access()
+        .children
+        .push(Arc::clone(&child));
+
+    pid as isize
 }
 
-/// set priority syscall
-///
-/// YOUR JOB: Set task priority
-pub fn sys_set_priority(_prio: isize) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_set_priority NOT IMPLEMENTED",
-        current_task().unwrap().process.upgrade().unwrap().getpid()
-    );
-    -1
+/// Set the weight used for future time slices.
+pub fn sys_set_priority(prio: isize) -> isize {
+    if prio < 2 {
+        return -1;
+    }
+    current_task().unwrap().inner_exclusive_access().priority = prio as usize;
+    prio
+}
+
+pub(super) fn with_memory<R>(f: impl FnOnce(&mut crate::mm::MemorySet) -> R) -> R {
+    f(&mut current_process().inner_exclusive_access().memory_set)
 }

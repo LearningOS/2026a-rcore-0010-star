@@ -25,6 +25,9 @@ pub struct ProcessControlBlock {
 
 /// Inner of Process Control Block
 pub struct ProcessControlBlockInner {
+    pub(crate) detect_deadlock: bool,
+    pub(crate) locks: crate::sync::ResourceTable,
+    pub(crate) permits: crate::sync::ResourceTable,
     /// is zombie?
     pub is_zombie: bool,
     /// memory set(address space)
@@ -116,6 +119,9 @@ impl ProcessControlBlock {
                     signals: SignalFlags::empty(),
                     tasks: Vec::new(),
                     task_res_allocator: RecycleAllocator::new(),
+                    detect_deadlock: false,
+                    locks: Default::default(),
+                    permits: Default::default(),
                     mutex_list: Vec::new(),
                     semaphore_list: Vec::new(),
                     condvar_list: Vec::new(),
@@ -242,6 +248,9 @@ impl ProcessControlBlock {
                     signals: SignalFlags::empty(),
                     tasks: Vec::new(),
                     task_res_allocator: RecycleAllocator::new(),
+                    detect_deadlock: false,
+                    locks: Default::default(),
+                    permits: Default::default(),
                     mutex_list: Vec::new(),
                     semaphore_list: Vec::new(),
                     condvar_list: Vec::new(),

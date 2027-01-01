@@ -41,7 +41,7 @@ pub fn sys_mutex_create(blocking: bool) -> isize {
         Some(Arc::new(MutexBlocking::new()))
     };
     let mut process_inner = process.inner_exclusive_access();
-    if let Some(id) = process_inner
+    let id = if let Some(id) = process_inner
         .mutex_list
         .iter()
         .enumerate()
@@ -53,48 +53,42 @@ pub fn sys_mutex_create(blocking: bool) -> isize {
     } else {
         process_inner.mutex_list.push(mutex);
         process_inner.mutex_list.len() as isize - 1
-    }
+    };
+    process_inner.locks.register(id as usize, 1);
+    id
 }
-/// mutex lock syscall
-pub fn sys_mutex_lock(mutex_id: usize) -> isize {
-    trace!(
-        "kernel:pid[{}] tid[{}] sys_mutex_lock",
-        current_task().unwrap().process.upgrade().unwrap().getpid(),
-        current_task()
-            .unwrap()
-            .inner_exclusive_access()
-            .res
-            .as_ref()
-            .unwrap()
-            .tid
-    );
-    let process = current_process();
-    let process_inner = process.inner_exclusive_access();
-    let mutex = Arc::clone(process_inner.mutex_list[mutex_id].as_ref().unwrap());
-    drop(process_inner);
-    drop(process);
-    mutex.lock();
+/// Refuse a deadlocking request before the primitive queues the task.
+pub fn sys_mutex_lock(id: usize) -> isize {
+    let tid = super::thread::sys_gettid() as usize;
+    let resource = {
+        let process = current_process();
+        let mut pcb = process.inner_exclusive_access();
+        let Some(obj) = pcb.mutex_list.get(id).and_then(Clone::clone) else {
+            return -1;
+        };
+        let detect = pcb.detect_deadlock;
+        if !pcb.locks.request(tid, id, detect) {
+            return -0xdead;
+        }
+        obj
+    };
+    resource.lock();
+    current_process()
+        .inner_exclusive_access()
+        .locks
+        .acquired(tid, id);
     0
 }
-/// mutex unlock syscall
-pub fn sys_mutex_unlock(mutex_id: usize) -> isize {
-    trace!(
-        "kernel:pid[{}] tid[{}] sys_mutex_unlock",
-        current_task().unwrap().process.upgrade().unwrap().getpid(),
-        current_task()
-            .unwrap()
-            .inner_exclusive_access()
-            .res
-            .as_ref()
-            .unwrap()
-            .tid
-    );
+/// Account for a direct handoff when a blocked thread is awakened.
+pub fn sys_mutex_unlock(id: usize) -> isize {
+    let tid = super::thread::sys_gettid() as usize;
     let process = current_process();
-    let process_inner = process.inner_exclusive_access();
-    let mutex = Arc::clone(process_inner.mutex_list[mutex_id].as_ref().unwrap());
-    drop(process_inner);
-    drop(process);
-    mutex.unlock();
+    let mut pcb = process.inner_exclusive_access();
+    let Some(obj) = pcb.mutex_list.get(id).and_then(Clone::clone) else {
+        return -1;
+    };
+    let waking = obj.unlock();
+    pcb.locks.release(tid, id, waking);
     0
 }
 /// semaphore create syscall
@@ -127,46 +121,41 @@ pub fn sys_semaphore_create(res_count: usize) -> isize {
             .push(Some(Arc::new(Semaphore::new(res_count))));
         process_inner.semaphore_list.len() - 1
     };
+    process_inner.permits.register(id, res_count);
     id as isize
 }
-/// semaphore up syscall
-pub fn sys_semaphore_up(sem_id: usize) -> isize {
-    trace!(
-        "kernel:pid[{}] tid[{}] sys_semaphore_up",
-        current_task().unwrap().process.upgrade().unwrap().getpid(),
-        current_task()
-            .unwrap()
-            .inner_exclusive_access()
-            .res
-            .as_ref()
-            .unwrap()
-            .tid
-    );
+/// Account for a direct handoff when a blocked thread is awakened.
+pub fn sys_semaphore_up(id: usize) -> isize {
+    let tid = super::thread::sys_gettid() as usize;
     let process = current_process();
-    let process_inner = process.inner_exclusive_access();
-    let sem = Arc::clone(process_inner.semaphore_list[sem_id].as_ref().unwrap());
-    drop(process_inner);
-    sem.up();
+    let mut pcb = process.inner_exclusive_access();
+    let Some(obj) = pcb.semaphore_list.get(id).and_then(Clone::clone) else {
+        return -1;
+    };
+    let waking = obj.up();
+    pcb.permits.release(tid, id, waking);
     0
 }
-/// semaphore down syscall
-pub fn sys_semaphore_down(sem_id: usize) -> isize {
-    trace!(
-        "kernel:pid[{}] tid[{}] sys_semaphore_down",
-        current_task().unwrap().process.upgrade().unwrap().getpid(),
-        current_task()
-            .unwrap()
-            .inner_exclusive_access()
-            .res
-            .as_ref()
-            .unwrap()
-            .tid
-    );
-    let process = current_process();
-    let process_inner = process.inner_exclusive_access();
-    let sem = Arc::clone(process_inner.semaphore_list[sem_id].as_ref().unwrap());
-    drop(process_inner);
-    sem.down();
+/// Refuse a deadlocking request before the primitive queues the task.
+pub fn sys_semaphore_down(id: usize) -> isize {
+    let tid = super::thread::sys_gettid() as usize;
+    let resource = {
+        let process = current_process();
+        let mut pcb = process.inner_exclusive_access();
+        let Some(obj) = pcb.semaphore_list.get(id).and_then(Clone::clone) else {
+            return -1;
+        };
+        let detect = pcb.detect_deadlock;
+        if !pcb.permits.request(tid, id, detect) {
+            return -0xdead;
+        }
+        obj
+    };
+    resource.down();
+    current_process()
+        .inner_exclusive_access()
+        .permits
+        .acquired(tid, id);
     0
 }
 /// condvar create syscall
@@ -221,31 +210,29 @@ pub fn sys_condvar_signal(condvar_id: usize) -> isize {
     condvar.signal();
     0
 }
-/// condvar wait syscall
+/// Release and reacquire via the same accounting path as explicit locking.
 pub fn sys_condvar_wait(condvar_id: usize, mutex_id: usize) -> isize {
-    trace!(
-        "kernel:pid[{}] tid[{}] sys_condvar_wait",
-        current_task().unwrap().process.upgrade().unwrap().getpid(),
-        current_task()
-            .unwrap()
-            .inner_exclusive_access()
-            .res
-            .as_ref()
-            .unwrap()
-            .tid
-    );
-    let process = current_process();
-    let process_inner = process.inner_exclusive_access();
-    let condvar = Arc::clone(process_inner.condvar_list[condvar_id].as_ref().unwrap());
-    let mutex = Arc::clone(process_inner.mutex_list[mutex_id].as_ref().unwrap());
-    drop(process_inner);
-    condvar.wait(mutex);
-    0
+    let Some(cond) = current_process()
+        .inner_exclusive_access()
+        .condvar_list
+        .get(condvar_id)
+        .and_then(Clone::clone)
+    else {
+        return -1;
+    };
+    if sys_mutex_unlock(mutex_id) != 0 {
+        return -1;
+    }
+    cond.wait();
+    sys_mutex_lock(mutex_id)
 }
-/// enable deadlock detection syscall
-///
-/// YOUR JOB: Implement deadlock detection, but might not all in this syscall
-pub fn sys_enable_deadlock_detect(_enabled: usize) -> isize {
-    trace!("kernel: sys_enable_deadlock_detect NOT IMPLEMENTED");
-    -1
+// LearningOS rCore-Tutorial-Guide ch8 and test cases: deadlock detection and wakeup accounting.
+// ChatGPT assisted with implementation and testing.
+/// Toggle deadlock detection for this process only.
+pub fn sys_enable_deadlock_detect(enabled: usize) -> isize {
+    if enabled > 1 {
+        return -1;
+    }
+    current_process().inner_exclusive_access().detect_deadlock = enabled == 1;
+    0
 }
