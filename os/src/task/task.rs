@@ -8,6 +8,8 @@ use crate::trap::{trap_handler, TrapContext};
 
 /// The task control block (TCB) of a task.
 pub struct TaskControlBlock {
+    /// Counters in syscall dispatch order.
+    pub(super) calls: [usize; crate::syscall::IDS.len()],
     /// Save task context
     pub task_cx: TaskContext,
 
@@ -57,6 +59,7 @@ impl TaskControlBlock {
         );
         let task_control_block = Self {
             task_status,
+            calls: [0; crate::syscall::IDS.len()],
             task_cx: TaskContext::goto_trap_return(kernel_stack_top),
             memory_set,
             trap_cx_ppn,

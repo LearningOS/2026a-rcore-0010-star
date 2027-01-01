@@ -202,3 +202,21 @@ pub fn current_trap_cx() -> &'static mut TrapContext {
 pub fn change_program_brk(size: i32) -> Option<usize> {
     TASK_MANAGER.change_current_program_brk(size)
 }
+
+pub(crate) fn with_current<R>(f: impl FnOnce(&mut TaskControlBlock) -> R) -> R {
+    let mut inner = TASK_MANAGER.inner.exclusive_access();
+    let id = inner.current_task;
+    f(&mut inner.tasks[id])
+}
+
+pub(crate) fn syscall_count(id: usize, increment: bool) -> isize {
+    let Some(slot) = crate::syscall::IDS.iter().position(|&n| n == id) else {
+        return 0;
+    };
+    with_current(|task| {
+        if increment {
+            task.calls[slot] += 1;
+        }
+        task.calls[slot] as isize
+    })
+}
