@@ -31,6 +31,11 @@ pub struct OSInodeInner {
 impl OSInode {
     /// create a new inode in memory
     pub fn new(readable: bool, writable: bool, inode: Arc<Inode>) -> Self {
+        OPEN_FILES
+            .exclusive_access()
+            .entry(inode.number())
+            .or_default()
+            .handles += 1;
         Self {
             readable,
             writable,
@@ -126,6 +131,10 @@ pub fn open_file(name: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
 }
 
 impl File for OSInode {
+    fn metadata(&self) -> Option<(u32, u32)> {
+        let id = self.inner.exclusive_access().inode.number();
+        Some((id, ROOT_INODE.links(id)))
+    }
     fn readable(&self) -> bool {
         self.readable
     }
@@ -155,5 +164,53 @@ impl File for OSInode {
             total_write_size += write_size;
         }
         total_write_size
+    }
+}
+
+#[derive(Default)]
+struct OpenState {
+    handles: usize,
+    removed: bool,
+}
+
+lazy_static! {
+    static ref OPEN_FILES: UPSafeCell<alloc::collections::BTreeMap<u32, OpenState>> =
+        unsafe { UPSafeCell::new(alloc::collections::BTreeMap::new()) };
+}
+
+pub(crate) fn link(old: &str, new: &str) -> Option<()> {
+    ROOT_INODE.link(old, new)
+}
+
+pub(crate) fn unlink(name: &str) -> Option<()> {
+    let inode = ROOT_INODE.find(name)?;
+    ROOT_INODE.unlink(name)?;
+    let id = inode.number();
+    if ROOT_INODE.links(id) == 0 {
+        let mut open = OPEN_FILES.exclusive_access();
+        if let Some(state) = open.get_mut(&id) {
+            state.removed = true;
+        } else {
+            drop(open);
+            inode.reclaim();
+        }
+    }
+    Some(())
+}
+
+impl Drop for OSInode {
+    fn drop(&mut self) {
+        let inner = self.inner.exclusive_access();
+        let id = inner.inode.number();
+        let mut open = OPEN_FILES.exclusive_access();
+        let state = open.get_mut(&id).unwrap();
+        state.handles -= 1;
+        if state.handles == 0 {
+            let removed = open.remove(&id).unwrap().removed;
+            drop(open);
+            if removed {
+                inner.inode.reclaim();
+            }
+        }
     }
 }

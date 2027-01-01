@@ -7,6 +7,10 @@ use crate::mm::UserBuffer;
 
 /// trait File for all file types
 pub trait File: Send + Sync {
+    /// Return inode number and hard link count for regular files.
+    fn metadata(&self) -> Option<(u32, u32)> {
+        None
+    }
     /// the file readable?
     fn readable(&self) -> bool;
     /// the file writable?
@@ -48,3 +52,5 @@ bitflags! {
 
 pub use inode::{list_apps, open_file, OSInode, OpenFlags};
 pub use stdio::{Stdin, Stdout};
+
+pub(crate) use inode::{link, unlink};

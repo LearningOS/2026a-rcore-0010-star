@@ -149,3 +149,13 @@ impl EasyFileSystem {
         )
     }
 }
+
+impl EasyFileSystem {
+    pub(crate) fn inode_number(&self, block: usize, offset: usize) -> u32 {
+        (((block - self.inode_area_start_block as usize) * BLOCK_SZ + offset)
+            / core::mem::size_of::<DiskInode>()) as u32
+    }
+    pub(crate) fn free_inode(&mut self, id: u32) {
+        self.inode_bitmap.dealloc(&self.block_device, id as usize);
+    }
+}
