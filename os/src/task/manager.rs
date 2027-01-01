@@ -23,7 +23,27 @@ impl TaskManager {
     }
     /// Take a process out of the ready queue
     pub fn fetch(&mut self) -> Option<Arc<TaskControlBlock>> {
-        self.ready_queue.pop_front()
+        // Stable minimum: equal virtual times keep FIFO order.
+        let (index, task) = self
+            .ready_queue
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, t)| t.inner_exclusive_access().stride)?;
+        let mut inner = task.inner_exclusive_access();
+        let pass = (1u128 << 96) / inner.priority as u128;
+        if let Some(next) = inner.stride.checked_add(pass) {
+            inner.stride = next;
+        } else {
+            let base = inner.stride;
+            for (j, other) in self.ready_queue.iter().enumerate() {
+                if j != index {
+                    other.inner_exclusive_access().stride -= base;
+                }
+            }
+            inner.stride = pass;
+        }
+        drop(inner);
+        self.ready_queue.remove(index)
     }
 }
 

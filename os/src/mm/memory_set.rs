@@ -279,6 +279,9 @@ impl MemorySet {
             .iter_mut()
             .find(|area| area.vpn_range.get_start() == start.floor())
         {
+            if new_end.ceil() > area.vpn_range.get_end() {
+                return false;
+            }
             area.shrink_to(&mut self.page_table, new_end.ceil());
             true
         } else {
@@ -294,8 +297,8 @@ impl MemorySet {
             .iter_mut()
             .find(|area| area.vpn_range.get_start() == start.floor())
         {
-            area.append_to(&mut self.page_table, new_end.ceil());
-            true
+            area.append_to(&mut self.page_table, new_end.ceil())
+                .is_some()
         } else {
             false
         }
@@ -372,11 +375,30 @@ impl MapArea {
         self.vpn_range = VPNRange::new(self.vpn_range.get_start(), new_end);
     }
     #[allow(unused)]
-    pub fn append_to(&mut self, page_table: &mut PageTable, new_end: VirtPageNum) {
-        for vpn in VPNRange::new(self.vpn_range.get_end(), new_end) {
-            self.map_one(page_table, vpn)
+    pub fn append_to(&mut self, page_table: &mut PageTable, new_end: VirtPageNum) -> Option<()> {
+        let old_end = self.vpn_range.get_end();
+        if new_end < old_end || new_end.0 > 1usize << 26 {
+            return None;
+        }
+        let range = VPNRange::new(old_end, new_end);
+        for vpn in range {
+            if page_table.translate(vpn).is_some_and(|pte| pte.is_valid()) {
+                return None;
+            }
+        }
+        // Do not change the break or install leaf PTEs until the whole range fits.
+        let flags = PTEFlags::from_bits(self.map_perm.bits)?;
+        let mut pending = BTreeMap::new();
+        for vpn in range {
+            page_table.find_pte_create(vpn)?;
+            pending.insert(vpn, frame_alloc()?);
+        }
+        for (vpn, frame) in pending {
+            page_table.map(vpn, frame.ppn, flags);
+            self.data_frames.insert(vpn, frame);
         }
         self.vpn_range = VPNRange::new(self.vpn_range.get_start(), new_end);
+        Some(())
     }
     /// data: start-aligned but maybe with shorter length
     /// assume that all frames were cleared before
@@ -446,4 +468,125 @@ pub fn remap_test() {
         .unwrap()
         .executable(),);
     println!("remap_test passed!");
+}
+
+impl MemorySet {
+    fn user_pte(&self, addr: usize, access: PTEFlags) -> Option<PageTableEntry> {
+        let va = VirtAddr::from(addr);
+        if usize::from(va) != addr {
+            return None;
+        }
+        self.translate(va.floor())
+            .filter(|p| p.flags().contains(PTEFlags::V | PTEFlags::U | access))
+    }
+    pub(crate) fn read_byte(&self, addr: usize) -> Option<u8> {
+        let pte = self.user_pte(addr, PTEFlags::R)?;
+        Some(pte.ppn().get_bytes_array()[addr % PAGE_SIZE])
+    }
+
+    /// Check every page before modifying any user bytes.
+    pub(crate) fn copy_out(&self, addr: usize, bytes: &[u8]) -> Option<()> {
+        let end = addr.checked_add(bytes.len())?;
+        let mut pos = addr;
+        while pos < end {
+            self.user_pte(pos, PTEFlags::W)?;
+            pos += (PAGE_SIZE - pos % PAGE_SIZE).min(end - pos);
+        }
+        let mut pos = addr;
+        while pos < end {
+            let offset = pos % PAGE_SIZE;
+            let n = (PAGE_SIZE - offset).min(end - pos);
+            let page = self.user_pte(pos, PTEFlags::W)?.ppn().get_bytes_array();
+            page[offset..offset + n].copy_from_slice(&bytes[pos - addr..pos - addr + n]);
+            pos += n;
+        }
+        Some(())
+    }
+
+    fn user_range(start: usize, len: usize) -> Option<VPNRange> {
+        let end = start.checked_add(len)?.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1);
+        if start % PAGE_SIZE != 0 || end > 1usize << 38 {
+            return None;
+        }
+        Some(VPNRange::new(
+            VirtAddr::from(start).floor(),
+            VirtAddr::from(end).floor(),
+        ))
+    }
+
+    pub(crate) fn mmap(&mut self, start: usize, len: usize, prot: usize) -> Option<()> {
+        let range = Self::user_range(start, len)?;
+        if !(1..=7).contains(&prot) {
+            return None;
+        }
+        if len == 0 {
+            return Some(());
+        }
+        let perm = MapPermission::U | MapPermission::from_bits((prot << 1) as u8)?;
+        let mut area = MapArea {
+            vpn_range: VPNRange::new(range.get_start(), range.get_start()),
+            data_frames: BTreeMap::new(),
+            map_type: MapType::Framed,
+            map_perm: perm,
+        };
+        area.append_to(&mut self.page_table, range.get_end())?;
+        self.areas.push(area);
+        Some(())
+    }
+
+    pub(crate) fn munmap(&mut self, start: usize, len: usize) -> Option<()> {
+        let range = Self::user_range(start, len)?;
+        if len == 0 {
+            return Some(());
+        }
+        for vpn in range {
+            let pte = self.translate(vpn)?;
+            if !pte.flags().contains(PTEFlags::V | PTEFlags::U) {
+                return None;
+            }
+        }
+        // Keep both surviving pieces so fork copies only pages still mapped.
+        let mut kept = Vec::new();
+        for mut area in self.areas.drain(..) {
+            let a = area.vpn_range.get_start();
+            let b = area.vpn_range.get_end();
+            let lo = a.max(range.get_start());
+            let hi = b.min(range.get_end());
+            if lo >= hi {
+                kept.push(area);
+                continue;
+            }
+            for vpn in VPNRange::new(lo, hi) {
+                area.unmap_one(&mut self.page_table, vpn);
+            }
+            if hi < b {
+                kept.push(MapArea {
+                    vpn_range: VPNRange::new(hi, b),
+                    data_frames: area.data_frames.split_off(&hi),
+                    map_type: area.map_type,
+                    map_perm: area.map_perm,
+                });
+            }
+            if a < lo {
+                area.vpn_range = VPNRange::new(a, lo);
+                kept.push(area);
+            }
+        }
+        self.areas = kept;
+        Some(())
+    }
+}
+
+impl MemorySet {
+    pub(crate) fn read_path(&self, addr: usize) -> Option<alloc::string::String> {
+        let mut bytes = Vec::new();
+        for n in 0..PAGE_SIZE {
+            let b = self.read_byte(addr.checked_add(n)?)?;
+            if b == 0 {
+                return alloc::string::String::from_utf8(bytes).ok();
+            }
+            bytes.push(b);
+        }
+        None
+    }
 }
