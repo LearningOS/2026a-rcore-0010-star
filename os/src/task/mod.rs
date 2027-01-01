@@ -52,7 +52,8 @@ lazy_static! {
     pub static ref TASK_MANAGER: TaskManager = {
         let num_app = get_num_app();
         let mut tasks = [TaskControlBlock {
-            task_cx: TaskContext::zero_init(),
+            calls: [0; crate::syscall::IDS.len()],
+ task_cx: TaskContext::zero_init(),
             task_status: TaskStatus::UnInit,
         }; MAX_APP_NUM];
         for (i, task) in tasks.iter_mut().enumerate() {
@@ -168,4 +169,22 @@ pub fn suspend_current_and_run_next() {
 pub fn exit_current_and_run_next() {
     mark_current_exited();
     run_next_task();
+}
+
+pub(crate) fn with_current<R>(f: impl FnOnce(&mut TaskControlBlock) -> R) -> R {
+    let mut inner = TASK_MANAGER.inner.exclusive_access();
+    let id = inner.current_task;
+    f(&mut inner.tasks[id])
+}
+
+pub(crate) fn syscall_count(id: usize, increment: bool) -> isize {
+    let Some(slot) = crate::syscall::IDS.iter().position(|&n| n == id) else {
+        return 0;
+    };
+    with_current(|task| {
+        if increment {
+            task.calls[slot] += 1;
+        }
+        task.calls[slot] as isize
+    })
 }
